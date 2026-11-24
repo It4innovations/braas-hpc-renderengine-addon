@@ -171,10 +171,20 @@ class BRaaSHPCContext:
               self.height, self.step_samples)
 
     def client_init(self):
-        use_gpujpeg = 1 if braas_hpc_renderengine_pref.preferences().braas_hpc_renderengine_use_gpujpeg else 0
+        pref = braas_hpc_renderengine_pref.preferences()
+        use_gpujpeg = 1 if pref.braas_hpc_renderengine_use_gpujpeg else 0
         braas_hpc_renderengine_dll.enable_gpujpeg(use_gpujpeg)
-        pixsize = int(braas_hpc_renderengine_pref.preferences().braas_hpc_renderengine_pixsize)
+        pixsize = int(pref.braas_hpc_renderengine_pixsize)
         braas_hpc_renderengine_dll.set_pixsize(pixsize) # e.g. 16 for half-float RGBA
+
+        # stream codec (overrides the pixel size for the non-legacy codecs)
+        codec = int(pref.braas_hpc_renderengine_codec)
+        if hasattr(braas_hpc_renderengine_dll, "set_stream_codec"):
+            if braas_hpc_renderengine_dll.set_stream_codec(codec, pref.stream_quality()) != 0:
+                print(f"BRaaS-HPC: stream codec {codec} is not supported by the library, using legacy")
+                braas_hpc_renderengine_dll.set_stream_codec(0, 0)
+        elif codec != 0:
+            print("BRaaS-HPC: the installed braas_hpc_renderengine_dll has no stream codecs, using legacy")
 
         braas_hpc_renderengine_dll.client_init(self.server.encode(), self.port, #_cam, self.port_data,
                                       self.width, self.height) #, self.step_samples, self.filename.encode()
@@ -796,6 +806,10 @@ class ViewportEngine(Engine):
                         f" | Samples: {current_samples}" \
                         f" | FPS (r): {rfps:.1f}" \
                         f" | FPS: {lfps:.1f}"
+                if hasattr(braas_hpc_renderengine_dll, "get_last_frame_size"):
+                    frame_size = braas_hpc_renderengine_dll.get_last_frame_size()
+                    if frame_size > 0:
+                        info_str += f" | Frame: {frame_size / 1048576.0:.2f} MB"
                 #f" | FPS (p): {render_fps:.1f}"
 
                 notify_status(info_str, "Render")
@@ -998,19 +1012,34 @@ class ViewportEngine(Engine):
         # if not self.is_rendered:
         #     return
 
+        # scene color management - applied by the server for the "GPUJPEG + server color
+        # management" codec (sent with the next camera update, does not restart the accumulation)
+        if hasattr(braas_hpc_renderengine_dll, "set_color_management"):
+            view_settings = scene.view_settings
+            braas_hpc_renderengine_dll.set_color_management(
+                scene.display_settings.display_device,
+                view_settings.view_transform,
+                view_settings.look,
+                view_settings.exposure,
+                view_settings.gamma)
+
         self.restart_render_event.set()
-        
+
         #self.render_event.wait()
 
         if self.is_resized or not self.is_rendered:
-            return              
+            return
 
-        #context.scene.braas_hpc_renderengine_data.is_rendered = True       
+        #context.scene.braas_hpc_renderengine_data.is_rendered = True
 
         texture_id = self.braas_hpc_renderengine_context.get_texture_id()
-        
+
+        # frames color managed by the server must not go through Blender's OCIO again
+        display_referred = hasattr(braas_hpc_renderengine_dll, "is_display_referred") and \
+            braas_hpc_renderengine_dll.is_display_referred() != 0
+
         # present
-        if True:
+        if not display_referred:
             gpu.state.blend_set('ALPHA_PREMULT')
             self.braas_hpc_renderengine_engine.bind_display_space_shader(scene)
             self.draw_texture_2d(texture_id, self.viewport_settings.border[0], self.viewport_settings.border[1][0], self.viewport_settings.border[1][1])        
