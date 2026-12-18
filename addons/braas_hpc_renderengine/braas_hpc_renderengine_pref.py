@@ -16,7 +16,7 @@
 #
 #####################################################################################################################
 
-"""Add-on preferences of BRaaS-HPC RenderEngine (stream codec and pixel format)."""
+"""Add-on preferences of BRaaS-HPC RenderEngine (stream codec, pixel format and viewport drawing)."""
 
 import bpy
 
@@ -51,6 +51,13 @@ codec_items = [
     ("3", "GPUJPEG + server color management", "The server applies the scene color management "
                                                 "(Display, View, Look, Exposure, Gamma) and streams GPUJPEG - "
                                                 "fastest, display referred"),
+]
+
+display_items = [
+    ("AUTO", "Auto", "OpenGL texture of the library when Blender uses the OpenGL GPU backend (fastest, "
+                     "CUDA-OpenGL interop), Blender GPU module with the Metal and Vulkan backends"),
+    ("GPU", "Blender GPU Module", "Copy every new frame into a texture of the Blender GPU module. Works with "
+                                  "every GPU backend (OpenGL, Metal, Vulkan)"),
 ]
 
 class BRaaSHPCRenderEnginePreferences(bpy.types.AddonPreferences):
@@ -104,6 +111,13 @@ class BRaaSHPCRenderEnginePreferences(bpy.types.AddonPreferences):
         default=90
     ) # type: ignore
 
+    braas_hpc_renderengine_display: bpy.props.EnumProperty(
+        name="Viewport Drawing",
+        description="How the received frames are drawn into the viewport (applied when the viewport render starts)",
+        items=display_items,
+        default="AUTO"
+    ) # type: ignore
+
     def stream_quality(self):
         """Quality parameter of the selected codec (LHC mantissa bits / JPEG quality, 0 = default)."""
         if self.braas_hpc_renderengine_codec == "2":
@@ -133,6 +147,7 @@ class BRaaSHPCRenderEnginePreferences(bpy.types.AddonPreferences):
             col.prop(self, "braas_hpc_renderengine_lhc_bits")
         elif self.braas_hpc_renderengine_codec == "3":
             col.prop(self, "braas_hpc_renderengine_jpeg_quality")
+        col.prop(self, "braas_hpc_renderengine_display")
         # col.prop(self, "braas_hpc_renderengine_server_name", text="Server")
         # col.prop(self, "braas_hpc_renderengine_port", text="Port")
 

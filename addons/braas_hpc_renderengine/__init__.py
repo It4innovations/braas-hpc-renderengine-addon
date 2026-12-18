@@ -35,7 +35,7 @@ bl_info = {
     "author": "Milan Jaros, Petr Strakos, Lubomir Riha",
     "description": "Remote viewport rendering on HPC (BRaaS-HPC render engine)",
     "blender": (5, 2, 0),
-    "version": (5, 2, 0),
+    "version": (5, 2, 1),
     "location": "Properties > Render > Render Engine: BRaaS-HPC",
     "warning": "",
     "doc_url": "https://github.com/It4innovations/braas-hpc-renderengine-addon",

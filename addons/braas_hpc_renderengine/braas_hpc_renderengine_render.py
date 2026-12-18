@@ -66,33 +66,62 @@ except ImportError as _local_error:
                                  "build the library and package the add-on with make_release.py (see README).")
 
 
+def library_has_opengl():
+    """True if the library can draw the frames into its OpenGL texture (built with WITH_CLIENT_EPOXY)."""
+    if braas_hpc_renderengine_dll is None:
+        return False
+    if hasattr(braas_hpc_renderengine_dll, "has_opengl"):
+        return braas_hpc_renderengine_dll.has_opengl()
+    # older wrapper: the texture id is -1 when the library is built without OpenGL
+    return braas_hpc_renderengine_dll.get_texture_id() != -1
+
+
+def library_has_copy_pixels():
+    """True if the library hands the frames over (copy_pixels) to be drawn with the Blender GPU module."""
+    return braas_hpc_renderengine_dll is not None and \
+        getattr(braas_hpc_renderengine_dll, "has_copy_pixels", lambda: False)()
+
+
 def library_error():
     """Why the native library cannot be used to display frames ("" = it can)."""
     if braas_hpc_renderengine_dll is None:
         return _dll_import_error
-    if hasattr(braas_hpc_renderengine_dll, "has_opengl"):
-        has_opengl = braas_hpc_renderengine_dll.has_opengl()
-    else:
-        # older wrapper: the texture id is -1 when the library is built without OpenGL
-        has_opengl = braas_hpc_renderengine_dll.get_texture_id() != -1
-    if not has_opengl:
-        return ("The native library was built without OpenGL support (WITH_CLIENT_EPOXY=OFF): it cannot draw "
-                "the frames into the viewport, which would stay black. Install the add-on from the release zip "
-                "or rebuild the library with -DWITH_CLIENT_EPOXY=ON.")
+    if not library_has_opengl() and not library_has_copy_pixels():
+        return ("The native library was built without OpenGL support (WITH_CLIENT_EPOXY=OFF) and is too old to "
+                "hand the frames over to the Blender GPU module: the viewport would stay black. Install the "
+                "add-on from the release zip.")
     return ""
+
+
+def gpu_backend():
+    """GPU backend of Blender ('OPENGL', 'METAL', 'VULKAN', ...); 'OPENGL' if it cannot be queried."""
+    try:
+        return gpu.platform.backend_type_get()
+    except Exception:
+        return 'OPENGL'
+
+
+def display_mode():
+    """How the frames are drawn: 'OPENGL' (texture of the library), 'GPU' (Blender GPU module), '' (cannot)."""
+    try:
+        setting = braas_hpc_renderengine_pref.preferences().braas_hpc_renderengine_display
+    except Exception:
+        setting = 'AUTO'
+    opengl = gpu_backend() == 'OPENGL' and library_has_opengl()
+    if setting == 'AUTO' and opengl:
+        return 'OPENGL'
+    if library_has_copy_pixels():
+        return 'GPU'
+    return 'OPENGL' if opengl else ''
 
 
 def gpu_backend_error():
-    """The frames are drawn with OpenGL: error message for other GPU backends ("" = OK)."""
-    try:
-        backend = gpu.platform.backend_type_get()
-    except Exception:
+    """Error message when the frames cannot be drawn with the GPU backend of Blender ("" = OK)."""
+    if braas_hpc_renderengine_dll is None or display_mode():
         return ""
-    if backend != 'OPENGL':
-        return (f"Blender uses the {backend} GPU backend, but BRaaS-HPC draws the frames with OpenGL: start Blender "
-                "with --gpu-backend opengl, or set Preferences > System > Display Graphics > Backend to OpenGL "
-                "and restart Blender.")
-    return ""
+    return (f"Blender uses the {gpu_backend()} GPU backend, but the installed native library can draw the frames "
+            "only with OpenGL (it is too old for the Blender GPU module). Install the add-on from the current "
+            "release zip, or start Blender with --gpu-backend opengl.")
 
 
 def render_error():
@@ -754,6 +783,12 @@ class ViewportEngine(Engine):
         self.is_synced = False
         self.is_rendered = False
         self.error_message = ""  # why the render thread stopped
+        # drawing: 'OPENGL' (texture of the library) or 'GPU' (Blender GPU module, see update_gpu_texture)
+        self.display = 'OPENGL'
+        self._gpu_texture = None
+        self._gpu_frame = -1
+        self._pixels = None      # last frame as copied from the library (bytes)
+        self._pixels_f32 = None  # the same as float RGBA for gpu.types.Buffer
         # self.is_denoised = False
         self.is_resized = False
 
@@ -788,6 +823,7 @@ class ViewportEngine(Engine):
         self.braas_hpc_renderengine_context.client_close_connection()
 
         self.sync_render_thread = None
+        self._gpu_texture = None
 
         #self.braas_hpc_renderengine_context = None
         #self.image_filter = None
@@ -897,6 +933,8 @@ class ViewportEngine(Engine):
                     frame_size = braas_hpc_renderengine_dll.get_last_frame_size()
                     if frame_size > 0:
                         info_str += f" | Frame: {frame_size / 1048576.0:.2f} MB"
+                if self.display == 'GPU':
+                    info_str += " | Draw: GPU module"
                 #f" | FPS (p): {render_fps:.1f}"
 
                 notify_status(info_str, "Render")
@@ -961,6 +999,15 @@ class ViewportEngine(Engine):
                                   ) #scene.braas_hpc_renderengine.server_settings.filename
         # if not self.braas_hpc_renderengine_context.gl_interop:
         #self.gl_texture = GLTexture(width, height)
+
+        # OpenGL texture of the library, or the Blender GPU module (Metal, Vulkan): the library must not
+        # call OpenGL then, it hands the frames over with copy_pixels()
+        self.display = display_mode() or 'OPENGL'
+        if hasattr(braas_hpc_renderengine_dll, "set_opengl_display"):
+            braas_hpc_renderengine_dll.set_opengl_display(self.display == 'OPENGL')
+        print(f"BRaaS-HPC: viewport drawing with {'the OpenGL texture of the library' if self.display == 'OPENGL' else 'the Blender GPU module'} "
+              f"(GPU backend {gpu_backend()})")
+
         self.braas_hpc_renderengine_context.client_init()     
         #################################
 
@@ -1006,6 +1053,53 @@ class ViewportEngine(Engine):
             cls._raw_shader = gpu.shader.create_from_info(info)
         return cls._raw_shader
 
+    def bind_frame_texture(self, shader, texture):
+        """Bind the frame to the sampler "image": a GPUTexture, or (None) the OpenGL texture of the library."""
+        if texture is None:
+            self.braas_hpc_renderengine_context.draw_texture()
+            shader.uniform_int("image", 0)
+        else:
+            shader.uniform_sampler("image", texture)
+
+    def update_gpu_texture(self):
+        """GPUTexture with the last frame (Blender GPU module drawing), None before the first frame.
+
+        A new texture is created only for a new frame: GPUTexture has no update method.
+        """
+        dll = braas_hpc_renderengine_dll
+        counter = dll.get_frame_counter()
+        if self._gpu_texture is not None and counter == self._gpu_frame:
+            return self._gpu_texture
+
+        for _ in range(2):
+            if self._pixels is None:
+                result, width, height, bits = dll.copy_pixels(None, 0)
+            else:
+                result, width, height, bits = dll.copy_pixels(self._pixels.ctypes.data, self._pixels.nbytes)
+            if result != 1:
+                break
+            # buffer too small (first frame, new size or pixel format)
+            self._pixels = np.empty(width * height * bits // 2, dtype=np.uint8)
+        if result != 0 or width * height == 0:
+            return self._gpu_texture
+
+        count = width * height * 4
+        if self._pixels_f32 is None or self._pixels_f32.size != count:
+            self._pixels_f32 = np.empty(count, dtype=np.float32)
+        frame = self._pixels[:count * bits // 8]
+        if bits == 8:
+            np.multiply(frame, np.float32(1.0 / 255.0), out=self._pixels_f32)
+        elif bits == 16:
+            self._pixels_f32[:] = frame.view(np.float16)
+        else:
+            self._pixels_f32[:] = frame.view(np.float32)
+
+        data = gpu.types.Buffer('FLOAT', count, self._pixels_f32)
+        self._gpu_texture = gpu.types.GPUTexture((width, height), format='RGBA32F' if bits == 32 else 'RGBA16F',
+                                                 data=data)
+        self._gpu_frame = counter
+        return self._gpu_texture
+
     def draw_texture_2d_raw(self, texture, position, width, height):
         """Draw the frame texture as it is (display referred, no OCIO) into the given rectangle."""
         from gpu_extras.batch import batch_for_shader
@@ -1023,8 +1117,7 @@ class ViewportEngine(Engine):
             gpu.matrix.scale((width, height))
 
             shader.bind()
-            self.braas_hpc_renderengine_context.draw_texture()
-            shader.uniform_int("image", 0)
+            self.bind_frame_texture(shader, texture)
             batch.draw(shader) 
         
     def draw_texture_2d(self, texture, position, width, height):
@@ -1053,8 +1146,7 @@ class ViewportEngine(Engine):
             # else:
             #     shader.uniform_sampler("image", texture)            
 
-            self.braas_hpc_renderengine_context.draw_texture()
-            shader.uniform_int("image", 0)
+            self.bind_frame_texture(shader, texture)
 
             batch.draw(shader)        
 
@@ -1132,7 +1224,12 @@ class ViewportEngine(Engine):
 
         #context.scene.braas_hpc_renderengine_data.is_rendered = True
 
-        texture_id = self.braas_hpc_renderengine_context.get_texture_id()
+        # the frame: a GPUTexture (Blender GPU module) or None (the library binds its OpenGL texture)
+        texture = None
+        if self.display == 'GPU':
+            texture = self.update_gpu_texture()
+            if texture is None:
+                return
 
         # frames color managed by the server must not go through Blender's OCIO again
         display_referred = hasattr(braas_hpc_renderengine_dll, "is_display_referred") and \
@@ -1142,14 +1239,14 @@ class ViewportEngine(Engine):
         if not display_referred:
             gpu.state.blend_set('ALPHA_PREMULT')
             self.braas_hpc_renderengine_engine.bind_display_space_shader(scene)
-            self.draw_texture_2d(texture_id, self.viewport_settings.border[0], self.viewport_settings.border[1][0], self.viewport_settings.border[1][1])        
+            self.draw_texture_2d(texture, self.viewport_settings.border[0], self.viewport_settings.border[1][0], self.viewport_settings.border[1][1])        
             self.braas_hpc_renderengine_engine.unbind_display_space_shader()
             gpu.state.blend_set('NONE')
         else:
             # Draw the texture without color management
             gpu.state.blend_set('ALPHA_PREMULT')
             # Skip display space shader binding to avoid color management
-            self.draw_texture_2d_raw(texture_id, self.viewport_settings.border[0], 
+            self.draw_texture_2d_raw(texture, self.viewport_settings.border[0], 
                                 self.viewport_settings.border[1][0], self.viewport_settings.border[1][1])
             gpu.state.blend_set('NONE')            
 
