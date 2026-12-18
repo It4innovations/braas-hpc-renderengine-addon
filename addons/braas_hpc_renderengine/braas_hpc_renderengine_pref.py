@@ -16,12 +16,26 @@
 #
 #####################################################################################################################
 
+"""Add-on preferences of BRaaS-HPC RenderEngine (stream codec and pixel format)."""
+
 import bpy
 
-ADDON_NAME = 'braas_hpc_renderengine'
+# the package name (also when the add-on is installed under a different module path)
+ADDON_NAME = __package__ or 'braas_hpc_renderengine'
+
+# reason why the render engine could not be registered (empty = OK), shown in the preferences
+_library_error = ""
+
+
+def set_library_error(message):
+    """Remember why the native library could not be loaded (empty string clears it)."""
+    global _library_error
+    _library_error = message
 
 #######################BRaaSHPCRenderEnginePreferences#########################################
 pixsize_items = [
+    ("0", "Auto (from server)", "Use the pixel format announced by the server. Older servers do not announce it: "
+                                "8 bit RGBA (raw or GPUJPEG) is detected, other formats have to be selected here"),
     ("8", "8 (RGBA - BYTE)", ""),
     ("16", "16 (RGBA - HALF)", ""),
     ("32", "32 (RGBA - FLOAT)", ""),
@@ -56,12 +70,16 @@ class BRaaSHPCRenderEnginePreferences(bpy.types.AddonPreferences):
 
     braas_hpc_renderengine_pixsize: bpy.props.EnumProperty(
         name="Pixel Size",
+        description="Pixel format of the frames sent by the server (Legacy codec). A server that announces "
+                    "its pixel format is always followed, the setting is used for older servers",
         items=pixsize_items,
-        default="8"
+        default="0"
     ) # type: ignore
 
     braas_hpc_renderengine_use_gpujpeg: bpy.props.BoolProperty(
         name="Use GPUJPEG",
+        description="The (older) server sends GPUJPEG compressed frames. Not needed with Auto or with "
+                    "a server that announces its pixel format",
         default=False
     ) # type: ignore
 
@@ -87,6 +105,7 @@ class BRaaSHPCRenderEnginePreferences(bpy.types.AddonPreferences):
     ) # type: ignore
 
     def stream_quality(self):
+        """Quality parameter of the selected codec (LHC mantissa bits / JPEG quality, 0 = default)."""
         if self.braas_hpc_renderengine_codec == "2":
             return self.braas_hpc_renderengine_lhc_bits
         if self.braas_hpc_renderengine_codec == "3":
@@ -96,13 +115,20 @@ class BRaaSHPCRenderEnginePreferences(bpy.types.AddonPreferences):
     def draw(self, context):
         layout = self.layout
 
+        if _library_error:
+            box = layout.box()
+            box.alert = True
+            box.label(text="The render engine cannot display frames:", icon='ERROR')
+            draw_wrapped(box, _library_error)
+
         box = layout.box()
         # box.label(text='TCP Server:')
         col = box.column()
         col.prop(self, "braas_hpc_renderengine_codec", text="Stream Codec")
         if self.braas_hpc_renderengine_codec == "0":
-            col.prop(self, "braas_hpc_renderengine_use_gpujpeg", text="Use GPUJPEG")
             col.prop(self, "braas_hpc_renderengine_pixsize", text="Pixel Size")
+            if self.braas_hpc_renderengine_pixsize != "0":
+                col.prop(self, "braas_hpc_renderengine_use_gpujpeg", text="Use GPUJPEG")
         elif self.braas_hpc_renderengine_codec == "2":
             col.prop(self, "braas_hpc_renderengine_lhc_bits")
         elif self.braas_hpc_renderengine_codec == "3":
@@ -110,19 +136,22 @@ class BRaaSHPCRenderEnginePreferences(bpy.types.AddonPreferences):
         # col.prop(self, "braas_hpc_renderengine_server_name", text="Server")
         # col.prop(self, "braas_hpc_renderengine_port", text="Port")
 
+def draw_wrapped(layout, text, width=90):
+    """Draw a long message as several labels."""
+    import textwrap
+    for line in textwrap.wrap(text, width):
+        layout.label(text=line)
+
 def ctx_preferences():
-    try:
-        return bpy.context.preferences
-    except AttributeError:
-        return bpy.context.user_preferences
+    """Blender preferences (bpy.context.preferences)."""
+    return bpy.context.preferences
 
 def preferences() -> BRaaSHPCRenderEnginePreferences:
+    """Preferences of this add-on."""
     return ctx_preferences().addons[ADDON_NAME].preferences
 
 def register():
     bpy.utils.register_class(BRaaSHPCRenderEnginePreferences)
-    pass
 
 def unregister():
     bpy.utils.unregister_class(BRaaSHPCRenderEnginePreferences)
-    pass

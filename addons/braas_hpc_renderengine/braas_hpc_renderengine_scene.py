@@ -16,16 +16,22 @@
 #
 #####################################################################################################################
 
+"""Scene helpers: bounding box of the data rendered by the remote server ("Load BBox")."""
+
 import os
 import bpy
 import numpy as np
 
 from . import braas_hpc_renderengine_pref
 
+# native library wrapper: bundled with the add-on, or installed separately (e.g. on PYTHONPATH)
 try:
     from . import braas_hpc_renderengine_dll
-except:
-    import braas_hpc_renderengine_dll
+except ImportError:
+    try:
+        import braas_hpc_renderengine_dll
+    except ImportError:
+        braas_hpc_renderengine_dll = None  # reported by braas_hpc_renderengine_render.library_error()
 
 class BRaaSHPCCreateBBoxOperator(bpy.types.Operator):
     bl_idname = "braas_hpc_renderengine.create_bbox"
@@ -49,6 +55,7 @@ class BRaaSHPCScene:
         return "BRaaS-HPC BBOX"
 
     def create_bbox(self, context):
+        """Create (or replace) a wireframe box object with the data bounds reported by the server."""
 
         # set env
         #pref = braas_hpc_renderengine_pref.preferences()

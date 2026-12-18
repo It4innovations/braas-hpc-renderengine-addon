@@ -20,6 +20,13 @@
 # Based on https://github.com/GPUOpen-LibrariesAndSDKs/RadeonProRenderBlenderAddon.git
 #####################################################################################################################
 
+"""BRaaS-HPC render engine: viewport rendering on a remote server.
+
+view_update() connects to the server (Render Properties > Server) and starts a background thread
+that sends the camera and receives frames through the native library; view_draw() draws the last
+frame (a GL texture owned by the library) into the viewport.
+"""
+
 import bpy
 import time
 
@@ -38,10 +45,67 @@ from mathutils import Matrix
 
 from . import braas_hpc_renderengine_pref
 
+# native library wrapper: bundled with the add-on, or installed separately (e.g. on PYTHONPATH).
+# Without it the render engine is still registered and shows why it cannot render.
+_dll_import_error = ""
 try:
     from . import braas_hpc_renderengine_dll
-except:
-    import braas_hpc_renderengine_dll
+except ImportError as _local_error:
+    try:
+        import braas_hpc_renderengine_dll
+    except ImportError:
+        braas_hpc_renderengine_dll = None
+        import os as _os
+        _package_dir = _os.path.join(_os.path.dirname(__file__), "braas_hpc_renderengine_dll")
+        if _os.path.isdir(_package_dir):
+            # the package is there, but its library could not be loaded
+            _dll_import_error = str(_local_error)
+        else:
+            _dll_import_error = ("The native library is missing: the add-on folder has no 'braas_hpc_renderengine_dll' "
+                                 "package. Install the add-on from the release zip (it contains the library) or "
+                                 "build the library and package the add-on with make_release.py (see README).")
+
+
+def library_error():
+    """Why the native library cannot be used to display frames ("" = it can)."""
+    if braas_hpc_renderengine_dll is None:
+        return _dll_import_error
+    if hasattr(braas_hpc_renderengine_dll, "has_opengl"):
+        has_opengl = braas_hpc_renderengine_dll.has_opengl()
+    else:
+        # older wrapper: the texture id is -1 when the library is built without OpenGL
+        has_opengl = braas_hpc_renderengine_dll.get_texture_id() != -1
+    if not has_opengl:
+        return ("The native library was built without OpenGL support (WITH_CLIENT_EPOXY=OFF): it cannot draw "
+                "the frames into the viewport, which would stay black. Install the add-on from the release zip "
+                "or rebuild the library with -DWITH_CLIENT_EPOXY=ON.")
+    return ""
+
+
+def gpu_backend_error():
+    """The frames are drawn with OpenGL: error message for other GPU backends ("" = OK)."""
+    try:
+        backend = gpu.platform.backend_type_get()
+    except Exception:
+        return ""
+    if backend != 'OPENGL':
+        return (f"Blender uses the {backend} GPU backend, but BRaaS-HPC draws the frames with OpenGL: start Blender "
+                "with --gpu-backend opengl, or set Preferences > System > Display Graphics > Backend to OpenGL "
+                "and restart Blender.")
+    return ""
+
+
+def render_error():
+    """First reason why the viewport render cannot start ("" = none)."""
+    return library_error() or gpu_backend_error()
+
+
+def last_connection_error(default):
+    """Message of the library for the last connection/protocol error, or default."""
+    message = ""
+    if braas_hpc_renderengine_dll is not None and hasattr(braas_hpc_renderengine_dll, "get_last_error_message"):
+        message = braas_hpc_renderengine_dll.get_last_error_message()
+    return message or default
 
 #####################################################################################################################
 
@@ -66,11 +130,12 @@ class BRaaSHPCShowPopupErrorMessage(bpy.types.Operator):
     
 #####################################################################################################################    
 class BRaaSHPCServerSettings(bpy.types.PropertyGroup):
+    """Per scene settings of the remote render server (Render Properties > Server)."""
 
     braas_hpc_renderengine_port: bpy.props.IntProperty(
         name="Port",
         min=0,
-        max=65565,
+        max=65535,
         default=8000
     ) # type: ignore
 
@@ -113,11 +178,14 @@ class BRaaSHPCServerSettings(bpy.types.PropertyGroup):
     ) # type: ignore    
 
 class BRaaSHPCRenderSettings(bpy.types.PropertyGroup):
+    """Scene.braas_hpc_renderengine"""
     server_settings: bpy.props.PointerProperty(
         type=BRaaSHPCServerSettings
         ) # type: ignore
 
 class BRaaSHPCData:
+    """Runtime state shared with the UI (not saved in the .blend file)."""
+
     def __init__(self):
         self.braas_hpc_renderengine_context = None
         self.braas_hpc_renderengine_process = None
@@ -134,6 +202,8 @@ class BRaaSHPCData:
 #         self.baseDensity = np.zeros((1), dtype=np.float32)          
 
 class BRaaSHPCContext:
+    """Client side of the connection: wraps the native library calls."""
+
     channels = 4
     send_cam_data_result = -1
 
@@ -172,10 +242,16 @@ class BRaaSHPCContext:
 
     def client_init(self):
         pref = braas_hpc_renderengine_pref.preferences()
-        use_gpujpeg = 1 if pref.braas_hpc_renderengine_use_gpujpeg else 0
-        braas_hpc_renderengine_dll.enable_gpujpeg(use_gpujpeg)
+        # pixel format: 0 = Auto, the library follows the format announced by the server. A server that
+        # announces its format is followed in any case, the manual setting is used for older servers.
         pixsize = int(pref.braas_hpc_renderengine_pixsize)
-        braas_hpc_renderengine_dll.set_pixsize(pixsize) # e.g. 16 for half-float RGBA
+        if pixsize == 0 and not getattr(braas_hpc_renderengine_dll, "has_pixel_format_negotiation", lambda: False)():
+            print("BRaaS-HPC: the installed library cannot negotiate the pixel format, using 8 bit RGBA "
+                  "(select the pixel size of the server in the add-on preferences)")
+            pixsize = 8
+        use_gpujpeg = 1 if (pixsize != 0 and pref.braas_hpc_renderengine_use_gpujpeg) else 0
+        braas_hpc_renderengine_dll.enable_gpujpeg(use_gpujpeg)
+        braas_hpc_renderengine_dll.set_pixsize(pixsize) # e.g. 16 for half-float RGBA, 0 = Auto
 
         # stream codec (overrides the pixel size for the non-legacy codecs)
         codec = int(pref.braas_hpc_renderengine_codec)
@@ -201,14 +277,19 @@ class BRaaSHPCContext:
         self.client_started = False
 
     def render(self, restart=False, tile=None):
+        """Send the camera (and the command script when it changed) and receive one frame.
+
+        Runs in the render thread. Raises an exception on a communication error.
+        """
         # cam
         if bpy.context.scene.braas_hpc_renderengine.server_settings.timesteps > 1:
             braas_hpc_renderengine_dll.set_timestep(bpy.context.scene.frame_current % bpy.context.scene.braas_hpc_renderengine.server_settings.timesteps)
 
         braas_hpc_renderengine_dll.send_cam_data()
 
-        if braas_hpc_renderengine_dll.com_error() == 1:
-            raise Exception("TCP error")
+        if braas_hpc_renderengine_dll.com_error() != 0:
+            raise Exception(last_connection_error(
+                f"Cannot send to the server {self.server}:{self.port} (not running or connection closed)"))
 
         # volume       
         #braas_hpc_renderengine_data = BRaaSHPCDataRender()
@@ -299,8 +380,9 @@ class BRaaSHPCContext:
         # image
         braas_hpc_renderengine_dll.recv_pixels_data()
 
-        if braas_hpc_renderengine_dll.com_error() == 1:
-            raise Exception("TCP error")        
+        if braas_hpc_renderengine_dll.com_error() != 0:
+            raise Exception(last_connection_error(
+                f"Connection to the server {self.server}:{self.port} lost"))
 
         return 1
 
@@ -671,6 +753,7 @@ class ViewportEngine(Engine):
         self.is_finished = True
         self.is_synced = False
         self.is_rendered = False
+        self.error_message = ""  # why the render thread stopped
         # self.is_denoised = False
         self.is_resized = False
 
@@ -806,6 +889,10 @@ class ViewportEngine(Engine):
                         f" | Samples: {current_samples}" \
                         f" | FPS (r): {rfps:.1f}" \
                         f" | FPS: {lfps:.1f}"
+                # pixel format of the received frames (negotiated with the server)
+                info_str += f" | Pixels: {braas_hpc_renderengine_dll.get_pixsize()} bit"
+                if getattr(braas_hpc_renderengine_dll, "get_stream_codec", lambda: 0)() == 0 and braas_hpc_renderengine_dll.is_gpujpeg():
+                    info_str += " GPUJPEG"
                 if hasattr(braas_hpc_renderengine_dll, "get_last_frame_size"):
                     frame_size = braas_hpc_renderengine_dll.get_last_frame_size()
                     if frame_size > 0:
@@ -819,8 +906,14 @@ class ViewportEngine(Engine):
             pass
 
         except Exception as e:
-            print(e)
-            
+            print(f"BRaaS-HPC: {e}")
+            # shown in the viewport (the render statistics) and in the Server panel
+            self.error_message = str(e)
+            try:
+                notify_status(f"Error: {e}", "Error")
+            except Exception:
+                pass
+
         self.is_finished = True
 
         # notifying viewport about error
@@ -883,37 +976,45 @@ class ViewportEngine(Engine):
 
         self.start_render()
 
+    # Shader that draws the texture without any color transform (frames already color managed by
+    # the server). Created once: compiling a shader in every redraw is expensive.
+    _raw_shader = None
+
+    @classmethod
+    def get_raw_shader(cls):
+        # Blender 5.x removed gpu.types.GPUShader(vertexcode, fragcode): use a create info
+        if cls._raw_shader is None:
+            vert_out = gpu.types.GPUStageInterfaceInfo("braas_hpc_raw_image_iface")
+            vert_out.smooth('VEC2', "texCoord_interp")
+
+            info = gpu.types.GPUShaderCreateInfo()
+            info.push_constant('MAT4', "ModelViewProjectionMatrix")
+            info.sampler(0, 'FLOAT_2D', "image")
+            info.vertex_in(0, 'VEC2', "pos")
+            info.vertex_in(1, 'VEC2', "texCoord")
+            info.vertex_out(vert_out)
+            info.fragment_out(0, 'VEC4', "fragColor")
+            info.vertex_source(
+                "void main() {\n"
+                "  gl_Position = ModelViewProjectionMatrix * vec4(pos, 0.0, 1.0);\n"
+                "  texCoord_interp = texCoord;\n"
+                "}\n")
+            info.fragment_source(
+                "void main() {\n"
+                "  fragColor = texture(image, texCoord_interp);\n"
+                "}\n")
+            cls._raw_shader = gpu.shader.create_from_info(info)
+        return cls._raw_shader
+
     def draw_texture_2d_raw(self, texture, position, width, height):
-        import gpu
+        """Draw the frame texture as it is (display referred, no OCIO) into the given rectangle."""
         from gpu_extras.batch import batch_for_shader
 
-        # Custom shader that doesn't transform colors
-        vertex_shader = '''
-        uniform mat4 ModelViewProjectionMatrix;
-        in vec2 pos;
-        in vec2 texCoord;
-        out vec2 texCoord_interp;
-        
-        void main() {
-            gl_Position = ModelViewProjectionMatrix * vec4(pos, 0.0, 1.0);
-            texCoord_interp = texCoord;
-        }
-        '''
-        
-        fragment_shader = '''
-        uniform sampler2D image;
-        in vec2 texCoord_interp;
-        out vec4 fragColor;
-        
-        void main() {
-            fragColor = texture(image, texCoord_interp);
-        }
-        '''
-        
-        coords = ((0, 0), (1, 0), (1, 1), (0, 1))
-        shader = gpu.types.GPUShader(vertex_shader, fragment_shader)
+        # unit quad as a triangle strip ('TRI_FAN' is deprecated)
+        coords = ((0, 0), (1, 0), (0, 1), (1, 1))
+        shader = self.get_raw_shader()
         batch = batch_for_shader(
-            shader, 'TRI_FAN',
+            shader, 'TRI_STRIP',
             {"pos": coords, "texCoord": coords},
         )
 
@@ -927,22 +1028,21 @@ class ViewportEngine(Engine):
             batch.draw(shader) 
         
     def draw_texture_2d(self, texture, position, width, height):
-        import gpu
+        """Draw the frame texture into the given rectangle (OCIO is applied by the bound display space shader)."""
         from gpu_extras.batch import batch_for_shader
 
-        coords = ((0, 0), (1, 0), (1, 1), (0, 1))
+        # unit quad as a triangle strip ('TRI_FAN' is deprecated)
+        coords = ((0, 0), (1, 0), (0, 1), (1, 1))
 
         shader = gpu.shader.from_builtin('IMAGE')
         batch = batch_for_shader(
-            shader, 'TRI_FAN',
+            shader, 'TRI_STRIP',
             {"pos": coords, "texCoord": coords},
         )
 
         with gpu.matrix.push_pop():
             gpu.matrix.translate(position)
             gpu.matrix.scale((width, height))
-
-            shader = gpu.shader.from_builtin('IMAGE')
 
             # if isinstance(texture, int):
             #     # Call the legacy bgl to not break the existing API
@@ -1110,6 +1210,16 @@ class BRaaSHPCRenderEngine(bpy.types.RenderEngine):
         if self.engine:
             return
 
+        # a missing/unsuitable library or GPU backend: say so instead of a black viewport
+        error = render_error()
+        if error:
+            self.update_stats("BRaaS-HPC", f"Error: {error}")
+            if not getattr(self, "error_reported", False):
+                self.error_reported = True
+                print(f"BRaaS-HPC: {error}")
+                self.report({'ERROR'}, f"BRaaS-HPC: {error}")
+            return
+
         self.engine = ViewportEngine(self)
         self.engine.sync(context, depsgraph)
 
@@ -1119,7 +1229,8 @@ class BRaaSHPCRenderEngine(bpy.types.RenderEngine):
     # Blender will draw overlays for selection and editing on top of the
     # rendered image automatically.
     def view_draw(self, context, depsgraph):
-        self.engine.draw(context)
+        if self.engine:
+            self.engine.draw(context)
 
     def update_render_passes(self, render_scene=None, render_layer=None):
         pass
@@ -1151,6 +1262,20 @@ class RENDER_PT_braas_hpc_renderengine_server(RenderButtonsPanel, bpy.types.Pane
 
         scene = context.scene
         server_settings = scene.braas_hpc_renderengine.server_settings
+
+        # why the viewport stays empty: library, GPU backend or the last connection error
+        error = render_error()
+        engine = context.scene.braas_hpc_renderengine_data.braas_hpc_renderengine_engine
+        if not error and engine is not None:
+            try:
+                error = getattr(engine.engine, "error_message", "") if engine.engine else ""
+            except ReferenceError:
+                error = ""
+        if error:
+            box = layout.box()
+            box.alert = True
+            box.label(text="BRaaS-HPC error:", icon='ERROR')
+            braas_hpc_renderengine_pref.draw_wrapped(box, error, 42)
 
         #pref = braas_hpc_renderengine_pref.preferences()
         box = layout.box()
@@ -1248,16 +1373,17 @@ def register():
 
 
 def unregister():
-    bpy.utils.unregister_class(BRaaSHPCRenderEngine)
-    bpy.utils.unregister_class(BRaaSHPCServerSettings)
-    bpy.utils.unregister_class(BRaaSHPCRenderSettings)
-    bpy.utils.unregister_class(RENDER_PT_braas_hpc_renderengine_server)
-    bpy.utils.unregister_class(BRaaSHPCShowPopupErrorMessage)
+    # reverse order of register(): first the users of the property groups, then the groups
+    for panel in get_panels():
+        if 'BRAAS_HPC' in panel.COMPAT_ENGINES:
+            panel.COMPAT_ENGINES.remove('BRAAS_HPC')
 
     delattr(bpy.types.Scene, 'braas_hpc_renderengine')
     delattr(bpy.types.Scene, 'braas_hpc_renderengine_data')
 
-    for panel in get_panels():
-        if 'BRAAS_HPC' in panel.COMPAT_ENGINES:
-            panel.COMPAT_ENGINES.remove('BRAAS_HPC')
+    bpy.utils.unregister_class(BRaaSHPCShowPopupErrorMessage)
+    bpy.utils.unregister_class(RENDER_PT_braas_hpc_renderengine_server)
+    bpy.utils.unregister_class(BRaaSHPCRenderSettings)
+    bpy.utils.unregister_class(BRaaSHPCServerSettings)
+    bpy.utils.unregister_class(BRaaSHPCRenderEngine)
 
