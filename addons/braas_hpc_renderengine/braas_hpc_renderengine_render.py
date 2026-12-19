@@ -783,6 +783,10 @@ class ViewportEngine(Engine):
         self.is_synced = False
         self.is_rendered = False
         self.error_message = ""  # why the render thread stopped
+        # A server that was just started may not listen yet (e.g. through an SSH tunnel the connection is
+        # accepted locally and closed right away): until the first frame the connection is made again.
+        self.connect_deadline = None     # time.monotonic() until which connecting again is tried
+        self.reconnect_requested = False  # set by the render thread, done by draw() (needs the GPU context)
         # drawing: 'OPENGL' (texture of the library) or 'GPU' (Blender GPU module, see update_gpu_texture)
         self.display = 'OPENGL'
         self._gpu_texture = None
@@ -828,6 +832,49 @@ class ViewportEngine(Engine):
         #self.braas_hpc_renderengine_context = None
         #self.image_filter = None
         #pass
+
+    # How long a server may need after its start until it listens (Python, GPU initialization)
+    CONNECT_WAIT = 90.0
+    CONNECT_RETRY_DELAY = 1.0
+
+    def _wait_for_server(self, notify_status):
+        """Render thread, after a communication error: True when the connection is to be made again
+        (no frame yet and the server may still be starting), then draw() reconnects."""
+        if self.is_finished or self.is_rendered or self.connect_deadline is None:
+            return False
+        remaining = self.connect_deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        context = self.braas_hpc_renderengine_context
+        if not getattr(self, "_waiting_reported", False):
+            self._waiting_reported = True
+            print(f"BRaaS-HPC: the server {context.server}:{context.port} does not answer yet, "
+                  f"trying again for {self.CONNECT_WAIT:.0f} s")
+        try:
+            notify_status(f"Waiting for the server {context.server}:{context.port} "
+                          f"({remaining:.0f} s)...", "Render")
+        except Exception:
+            pass
+        retry_at = time.monotonic() + self.CONNECT_RETRY_DELAY
+        while time.monotonic() < retry_at:
+            if self.is_finished:
+                return False
+            time.sleep(0.1)
+        if self.is_finished:
+            return False
+        self.reconnect_requested = True
+        self.braas_hpc_renderengine_engine.tag_redraw()
+        return True
+
+    def _reconnect(self):
+        """Main thread (draw): connect to the server again and start a new render thread."""
+        self.reconnect_requested = False
+        if self.sync_render_thread:
+            self.sync_render_thread.join()  # it has ended or ends right after _wait_for_server()
+            self.sync_render_thread = None
+        self.braas_hpc_renderengine_context.client_close_connection()
+        self.braas_hpc_renderengine_context.client_init()
+        self.start_render()
 
     def _do_sync_render(self):
         """
@@ -944,6 +991,8 @@ class ViewportEngine(Engine):
             pass
 
         except Exception as e:
+            if self._wait_for_server(notify_status):
+                return  # draw() connects again and starts a new render thread
             print(f"BRaaS-HPC: {e}")
             # shown in the viewport (the render statistics) and in the Server panel
             self.error_message = str(e)
@@ -1008,7 +1057,9 @@ class ViewportEngine(Engine):
         print(f"BRaaS-HPC: viewport drawing with {'the OpenGL texture of the library' if self.display == 'OPENGL' else 'the Blender GPU module'} "
               f"(GPU backend {gpu_backend()})")
 
-        self.braas_hpc_renderengine_context.client_init()     
+        self.connect_deadline = time.monotonic() + self.CONNECT_WAIT
+        self._waiting_reported = False
+        self.braas_hpc_renderengine_context.client_init()
         #################################
 
         # reset scene
@@ -1154,6 +1205,11 @@ class ViewportEngine(Engine):
         # log("Draw")
 
         if not self.is_synced or self.is_finished:
+            return
+
+        if self.reconnect_requested:
+            # the server did not answer yet (see _wait_for_server)
+            self._reconnect()
             return
 
         scene = context.scene
